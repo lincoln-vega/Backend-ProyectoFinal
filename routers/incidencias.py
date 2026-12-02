@@ -1,6 +1,69 @@
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Dict, Any
+
+PERU_TZ = timezone(timedelta(hours=-5))
+
+
+def _parse_created_at_lima(created_at: Any) -> Optional[datetime]:
+    if not created_at:
+        return None
+    if isinstance(created_at, datetime):
+        dt = created_at
+    else:
+        raw = str(created_at).strip().replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(raw)
+        except Exception:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(PERU_TZ)
+
+
+def normalizar_fecha_hora_incidencia(valor: Optional[str], created_at: Any = None) -> str:
+    """Normaliza cualquier fechaPresentacion (solo fecha, 'Hoy ...', vacío) a 'YYYY-MM-DD HH:MM' (hora Perú)."""
+    ref_dt = _parse_created_at_lima(created_at) or datetime.now(PERU_TZ)
+    raw = str(valor or "").strip()
+    if not raw:
+        return ref_dt.strftime("%Y-%m-%d %H:%M")
+
+    # Ya viene en formato estándar YYYY-MM-DD HH:MM
+    m_std = re.match(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})", raw)
+    if m_std:
+        return f"{m_std.group(1)} {m_std.group(2)}"
+
+    # Texto relativo tipo "Hoy 07:29 p. m." o "Ayer 03:10 PM"
+    low = raw.lower()
+    if low.startswith("hoy") or low.startswith("ayer"):
+        if created_at:
+            return ref_dt.strftime("%Y-%m-%d %H:%M")
+        base_dt = ref_dt - timedelta(days=1) if low.startswith("ayer") else ref_dt
+        m_tm = re.search(r"(\d{1,2}):(\d{2})\s*(a\.?\s*m\.?|p\.?\s*m\.?)?", low)
+        if m_tm:
+            hh, mm = int(m_tm.group(1)), int(m_tm.group(2))
+            ampm = (m_tm.group(3) or "").replace(".", "").replace(" ", "")
+            if ampm == "pm" and hh < 12:
+                hh += 12
+            elif ampm == "am" and hh == 12:
+                hh = 0
+            return f"{base_dt.strftime('%Y-%m-%d')} {hh:02d}:{mm:02d}"
+        return base_dt.strftime("%Y-%m-%d %H:%M")
+
+    # Solo fecha ISO (YYYY-MM-DD) sin hora
+    m_iso_date = re.match(r"^(\d{4}-\d{2}-\d{2})$", raw)
+    if m_iso_date:
+        return f"{m_iso_date.group(1)} {ref_dt.strftime('%H:%M')}"
+
+    # Formato peruano D/M/YYYY o DD/MM/YYYY (con o sin hora)
+    m_pe = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})(?:[ T]+(\d{1,2}:\d{2}))?$", raw)
+    if m_pe:
+        dd, mm, yyyy = int(m_pe.group(1)), int(m_pe.group(2)), int(m_pe.group(3))
+        hhmm = m_pe.group(4) or ref_dt.strftime("%H:%M")
+        parts = hhmm.split(":")
+        return f"{yyyy:04d}-{mm:02d}-{dd:02d} {int(parts[0]):02d}:{int(parts[1]):02d}"
+
+    return raw
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, AliasChoices
 from database import load_db, save_db, get_pg_connection, fetch_all_as_dict, fetch_one_as_dict
@@ -107,7 +170,11 @@ def normalizar_incidencia(row: Dict[str, Any]) -> Dict[str, Any]:
     docente_propuesto = row.get("docentePropuesto") or row.get("docentepropuesto")
     docente_reemplazo = row.get("docenteReemplazo") or row.get("docentereemplazo")
     horario_actualizado = row.get("horarioActualizado") or row.get("horarioactualizado")
-    fecha_presentacion = row.get("fechaPresentacion") or row.get("fechapresentacion")
+    fecha_presentacion_raw = row.get("fechaPresentacion") or row.get("fechapresentacion")
+    fecha_presentacion = normalizar_fecha_hora_incidencia(
+        fecha_presentacion_raw,
+        created_at=row.get("created_at"),
+    )
     archivo_nombre = row.get("archivoNombre") or row.get("archivonombre")
     archivo_url = row.get("archivoUrl") or row.get("archivo_url")
     archivo_path = row.get("archivoPath") or row.get("archivo_path")
@@ -252,7 +319,7 @@ def registrar_incidencia(datos: IncidenciaCreate):
     else:
         nuevo_id = requested_id
 
-    fecha_pres = datos.fechaPresentacion or datetime.now().strftime("%Y-%m-%d %H:%M")
+    fecha_pres = normalizar_fecha_hora_incidencia(datos.fechaPresentacion)
 
     nueva_incidencia = normalizar_incidencia(
         {

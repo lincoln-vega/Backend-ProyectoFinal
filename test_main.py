@@ -1512,6 +1512,46 @@ def test_registrar_pagos_y_matriculas_auto_resuelve_colisiones_de_id_y_actualiza
     assert float(mat_updated["saldoPendiente"]) == 400.0
 
 
+def test_incidencias_normaliza_fecha_y_hora_en_formato_estandar():
+    """Verifica que fechas sin hora ('2/12/2026') o relativas ('Hoy 07:29 p. m.') se normalicen a 'YYYY-MM-DD HH:MM'."""
+    import re as _re
+
+    r1 = client.post(
+        "/incidencias",
+        headers=ADMIN_HEADERS,
+        json={
+            "id": "INC-FECHA-SOLA",
+            "docente": "Prof. Prueba Fecha",
+            "tipo": "Inasistencia por Conectividad",
+            "fechaPresentacion": "2/12/2026",
+            "materia": "Historia",
+            "horario": "08:00 - 10:00",
+            "motivo": "Corte de internet",
+        },
+    )
+    assert r1.status_code == 201, r1.text
+    f1 = r1.json()["incidencia"]["fechaPresentacion"]
+    assert _re.match(r"^2026-12-02 \d{2}:\d{2}$", f1), f"Formato inesperado: {f1}"
+
+    r2 = client.post(
+        "/incidencias",
+        headers=DOCENTE_HEADERS,
+        json={
+            "id": "INC-FECHA-HOY",
+            "docente": "Prof. Prueba Hoy",
+            "tipo": "Inasistencia por Salud / Médica",
+            "fechaPresentacion": "Hoy 07:29 p. m.",
+            "materia": "Biología",
+            "horario": "10:00 - 12:00",
+            "motivo": "Descanso médico",
+        },
+    )
+    assert r2.status_code == 201, r2.text
+    f2 = r2.json()["incidencia"]["fechaPresentacion"]
+    assert _re.match(r"^\d{4}-\d{2}-\d{2} 19:29$", f2), f"Formato inesperado: {f2}"
+
+
+
 
 
 
