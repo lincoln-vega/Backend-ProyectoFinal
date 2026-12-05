@@ -1551,6 +1551,301 @@ def test_incidencias_normaliza_fecha_y_hora_en_formato_estandar():
     assert _re.match(r"^\d{4}-\d{2}-\d{2} 19:29$", f2), f"Formato inesperado: {f2}"
 
 
+# --- PRUEBAS CAPA 1A + CAPA 2A: DOCENTES SIN CURSOS, INCIDENCIAS GENERALES Y SYNC BIDIRECCIONAL ---
+
+def test_incidencia_general_docente_sin_cursos_no_falla():
+    """Capa 1A: Un docente sin cursos puede registrar una incidencia general sin cursoId/materia/horario."""
+    r = client.post(
+        "/incidencias",
+        headers=DOCENTE_HEADERS,
+        json={
+            "id": "INC-SIN-CURSO-01",
+            "tipo": "Inasistencia Inesperada",
+            "cursoId": "",
+            "motivo": "Permiso médico general del día",
+        },
+    )
+    assert r.status_code == 201, r.text
+    inc = r.json()["incidencia"]
+    assert inc["cursoId"] is None
+    assert inc["cursoid"] is None
+    assert inc["esGeneral"] is True
+    assert inc["materia"] == "Sin curso asignado / General"
+    assert inc["horario"] == "No especificado"
+    assert inc["docenteId"] == "USR-107"
+    assert inc["docente"] == "Docente Test"
+
+
+def test_incidencia_permuta_sin_curso_rechazada_422():
+    """Capa 1A: Una solicitud de Permuta / Reemplazo sin curso asignado debe rechazarse limpiamente con 422."""
+    r = client.post(
+        "/incidencias",
+        headers=DOCENTE_HEADERS,
+        json={
+            "id": "INC-PERMUTA-SIN-CURSO",
+            "tipo": "Solicitud de Permuta / Reemplazo",
+            "cursoId": "",
+            "materia": "",
+            "motivo": "Solicito reemplazo pero no tengo cursos asignados",
+        },
+    )
+    assert r.status_code == 422
+    assert "permuta o reemplazo" in r.json().get("detail", "").lower()
+
+
+def test_incidencia_con_curso_id_autocompleta_materia_y_horario():
+    """Capa 1A: Si se envía cursoId sin materia/horario, el backend los completa desde courses."""
+    r = client.post(
+        "/incidencias",
+        headers=DOCENTE_HEADERS,
+        json={
+            "id": "INC-AUTOFILL-CRS001",
+            "tipo": "Tardanza",
+            "cursoId": "CRS-001",
+            "motivo": "Retraso por falla eléctrica",
+        },
+    )
+    assert r.status_code == 201, r.text
+    inc = r.json()["incidencia"]
+    assert inc["cursoId"] == "CRS-001"
+    assert inc["esGeneral"] is False
+    assert "Álgebra" in inc["materia"]
+    assert inc["horario"] != "No especificado"
+
+
+def test_cursos_disponibles_y_sincronizacion_bidireccional_docente():
+    """Capa 2A: Crear curso sin docente, filtrarlo como disponible, asignarlo desde PUT /usuarios y liberarlo."""
+    from database import load_db, save_db
+
+    curso_libre_id = "CRS-VACANTE-TEST-01"
+    curso_cruce_id = "CRS-VACANTE-TEST-02"
+    doc_temp_id = "USR-DOC-SYNC-TEST"
+
+    db = load_db()
+    db["courses"] = [c for c in db.get("courses", []) if c.get("id") not in {curso_libre_id, curso_cruce_id}]
+    db["users"] = [u for u in db.get("users", []) if u.get("id") != doc_temp_id]
+    db["users"].append({
+        "id": doc_temp_id,
+        "nombres": "Laura",
+        "apellidos": "Mendoza Sync",
+        "dni": "49112233",
+        "correo": "laura.sync@academia.edu.pe",
+        "celular": "988112233",
+        "rol": "docente",
+        "estado": "Activo",
+        "areaAcademica": "Ciencias Exactas",
+        "ciclovirtual": "Semestral",
+        "cursosAsignados": [],
+        "cursosInscritos": [],
+    })
+    save_db(db)
+
+    try:
+        # 1. Crear dos cursos sin docente que se cruzan en horario (Jueves 14:00-16:00 y 15:00-17:00)
+        r_c1 = client.post(
+            "/horarios/cursos",
+            headers=ADMIN_HEADERS,
+            json={
+                "id": curso_libre_id,
+                "asignatura": "Geometría Analítica",
+                "area": "Ciencias Exactas",
+                "carrera": "Ingeniería Civil",
+                "dias": ["Jueves"],
+                "horaInicio": "14:00",
+                "horaFin": "16:00",
+            },
+        )
+        assert r_c1.status_code == 201, r_c1.text
+        assert r_c1.json()["curso"]["docenteId"] is None
+
+        r_c2 = client.post(
+            "/horarios/cursos",
+            headers=ADMIN_HEADERS,
+            json={
+                "id": curso_cruce_id,
+                "asignatura": "Trigonometría Avanzada",
+                "area": "Ciencias Exactas",
+                "carrera": "Ingeniería Civil",
+                "dias": ["Jueves"],
+                "horaInicio": "15:00",
+                "horaFin": "17:00",
+            },
+        )
+        assert r_c2.status_code == 201, r_c2.text
+
+        # 2. Ambos aparecen en GET /horarios/cursos?solo_disponibles=true&area=Ciencias Exactas
+        r_disp = client.get(
+            "/horarios/cursos?solo_disponibles=true&area=Ciencias%20Exactas",
+            headers=ADMIN_HEADERS,
+        )
+        assert r_disp.status_code == 200
+        disp_ids = {c["id"] for c in r_disp.json()}
+        assert curso_libre_id in disp_ids
+        assert curso_cruce_id in disp_ids
+
+        # 3. Intentar asignar ambos cursos con cruce horario al mismo docente -> 400 Conflicto
+        r_conflict = client.put(
+            f"/usuarios/{doc_temp_id}",
+            headers=ADMIN_HEADERS,
+            json={"cursosAsignados": [curso_libre_id, curso_cruce_id]},
+        )
+        assert r_conflict.status_code == 400
+        assert "Conflicto" in r_conflict.json().get("detail", "")
+
+        # 4. Asignar solo el primero desde PUT /usuarios -> actualiza courses.docenteId y courses.docente
+        r_assign = client.put(
+            f"/usuarios/{doc_temp_id}",
+            headers=ADMIN_HEADERS,
+            json={"cursosAsignados": [curso_libre_id]},
+        )
+        assert r_assign.status_code == 200, r_assign.text
+        assert r_assign.json()["cursosAsignados"] == [curso_libre_id]
+
+        r_by_doc = client.get(f"/horarios/cursos?docente_id={doc_temp_id}", headers=ADMIN_HEADERS)
+        assert r_by_doc.status_code == 200
+        doc_courses = r_by_doc.json()
+        assert len(doc_courses) == 1
+        assert doc_courses[0]["id"] == curso_libre_id
+        assert doc_courses[0]["docente"] == "Laura Mendoza Sync"
+
+        r_disp_after = client.get("/horarios/cursos?solo_disponibles=true", headers=ADMIN_HEADERS)
+        assert curso_libre_id not in {c["id"] for c in r_disp_after.json()}
+
+        # 5. Desasignar cursos del docente -> libera el curso en courses
+        r_unassign = client.put(
+            f"/usuarios/{doc_temp_id}",
+            headers=ADMIN_HEADERS,
+            json={"cursosAsignados": []},
+        )
+        assert r_unassign.status_code == 200, r_unassign.text
+        assert r_unassign.json()["cursosAsignados"] == []
+
+        r_disp_final = client.get("/horarios/cursos?solo_disponibles=true", headers=ADMIN_HEADERS)
+        assert curso_libre_id in {c["id"] for c in r_disp_final.json()}
+    finally:
+        # Limpiar datos temporales de prueba
+        db_clean = load_db()
+        db_clean["courses"] = [
+            c for c in db_clean.get("courses", []) if c.get("id") not in {curso_libre_id, curso_cruce_id}
+        ]
+        db_clean["users"] = [u for u in db_clean.get("users", []) if u.get("id") != doc_temp_id]
+        save_db(db_clean)
+
+
+def test_crear_docente_con_cursos_asignados_sincroniza_courses_pg(monkeypatch):
+    """Capa 2A (PostgreSQL): Al crear un docente con cursosAsignados, actualiza courses.docenteId en la misma transacción."""
+    class FakeCursorSync:
+        description = None
+        row = None
+        rows = []
+        updated_courses_params = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def execute(self, query, values=()):
+            if "WHERE correo = %s OR dni = %s OR auth_user_id" in query:
+                self.description = [("id",)]
+                self.row = None
+                self.rows = []
+            elif "WHERE id ~" in query:
+                self.description = [("id",)]
+                self.row = ("USR-100",)
+                self.rows = [("USR-100",)]
+            elif "INSERT INTO users" in query:
+                cols = [
+                    "id", "auth_user_id", "nombres", "apellidos", "tipoDocumento",
+                    "dni", "fechaNacimiento", "correo", "celular", "carreraObjetivo",
+                    "areaAcademica", "rol", "estado",
+                ]
+                self.description = [(c,) for c in cols]
+                self.row = (
+                    "USR-101",
+                    "00000000-0000-4000-8000-000000000021",
+                    "Carlos",
+                    "Rojas Vega",
+                    "DNI",
+                    "44556677",
+                    "1990-05-10",
+                    "carlos.rojas@academia.edu.pe",
+                    "987000111",
+                    "Cátedra de Química",
+                    "Ciencias Exactas",
+                    "docente",
+                    "Activo",
+                )
+                self.rows = [self.row]
+            elif 'SELECT id FROM courses WHERE "docenteId" = %s' in query:
+                self.description = [("id",)]
+                self.row = None
+                self.rows = []
+            elif "FROM courses" in query and "FOR UPDATE" in query:
+                cols = ["id", "asignatura", "docenteId", "docente", "dias", "horaInicio", "horaFin", "estado"]
+                self.description = [(c,) for c in cols]
+                self.row = ("CRS-VAC-1", "Química Orgánica", None, None, ["Martes"], "10:00", "12:00", "Activo")
+                self.rows = [self.row]
+            elif "UPDATE courses" in query:
+                self.updated_courses_params = values
+                self.description = None
+                self.row = None
+                self.rows = []
+            elif "UPDATE users" in query:
+                self.description = None
+                self.row = None
+                self.rows = []
+            else:
+                raise AssertionError(f"SQL inesperado en test de sincronización: {query}")
+
+        def fetchone(self):
+            return self.row
+
+        def fetchall(self):
+            return self.rows
+
+    class FakeConnSync:
+        def __init__(self):
+            self.cur = FakeCursorSync()
+            self.committed = False
+
+        def cursor(self):
+            return self.cur
+
+        def commit(self):
+            self.committed = True
+
+        def rollback(self):
+            raise AssertionError("No debía hacer rollback")
+
+        def close(self):
+            pass
+
+    conn = FakeConnSync()
+    monkeypatch.setattr(usuarios_router, "get_pg_connection", lambda: conn)
+
+    res = client.post(
+        "/usuarios/",
+        headers=ADMIN_HEADERS,
+        json={
+            "authUserId": "00000000-0000-4000-8000-000000000021",
+            "nombres": "Carlos",
+            "apellidos": "Rojas Vega",
+            "correo": "carlos.rojas@academia.edu.pe",
+            "dni": "44556677",
+            "celular": "987000111",
+            "rol": "docente",
+            "estado": "Activo",
+            "cursosAsignados": ["CRS-VAC-1"],
+        },
+    )
+    assert res.status_code == 201, res.text
+    assert conn.committed is True
+    assert conn.cur.updated_courses_params == ("USR-101", "Carlos Rojas Vega", ["CRS-VAC-1"])
+    assert res.json()["cursosAsignados"] == ["CRS-VAC-1"]
+
+
 
 
 

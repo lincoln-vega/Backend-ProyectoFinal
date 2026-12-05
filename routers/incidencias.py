@@ -76,6 +76,74 @@ router = APIRouter(prefix="/incidencias", tags=["Incidencias y Permutas"])
 
 # --- MODELOS PYDANTIC ---
 
+DEFAULT_MATERIA_SIN_CURSO = "Sin curso asignado / General"
+DEFAULT_HORARIO_SIN_CURSO = "No especificado"
+
+
+def _es_placeholder_sin_curso(texto: Optional[str]) -> bool:
+    t = str(texto or "").strip().lower()
+    if not t:
+        return True
+    return t in {
+        "sin curso",
+        "sin curso asignado",
+        "sin curso asignado / general",
+        "ninguno",
+        "general",
+        "n/a",
+        "-",
+    }
+
+
+def _formatear_horario_curso(curso: Dict[str, Any]) -> str:
+    if not curso:
+        return DEFAULT_HORARIO_SIN_CURSO
+    if str(curso.get("horario") or "").strip():
+        return str(curso["horario"]).strip()
+    dias = curso.get("dias") or []
+    if isinstance(dias, str):
+        dias_txt = dias.strip()
+    elif isinstance(dias, list):
+        dias_txt = ", ".join(str(d).strip() for d in dias if str(d).strip())
+    else:
+        dias_txt = ""
+    h_ini = str(curso.get("horaInicio") or curso.get("hora_inicio") or "").strip()
+    h_fin = str(curso.get("horaFin") or curso.get("hora_fin") or "").strip()
+    rango = f"{h_ini} - {h_fin}".strip(" -") if (h_ini or h_fin) else ""
+    combinado = f"{dias_txt} {rango}".strip()
+    return combinado or DEFAULT_HORARIO_SIN_CURSO
+
+
+def _buscar_curso_para_incidencia(
+    curso_id: Optional[str],
+    conn=None,
+    db: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    cid = str(curso_id or "").strip()
+    if not cid:
+        return None
+    if conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, asignatura, dias, "horaInicio", "horaFin", "docenteId", docente
+                    FROM courses
+                    WHERE id = %s
+                    LIMIT 1;
+                    """,
+                    (cid,),
+                )
+                row = fetch_one_as_dict(cur)
+                if row:
+                    return row
+        except Exception:
+            pass
+    if db:
+        return next((c for c in db.get("courses", []) if str(c.get("id") or "") == cid), None)
+    return None
+
+
 class IncidenciaCreate(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
@@ -84,16 +152,16 @@ class IncidenciaCreate(BaseModel):
         default=None,
         validation_alias=AliasChoices("docenteId", "docenteid"),
     )
-    docente: str
+    docente: Optional[str] = None
     dni: Optional[str] = None
     correo: Optional[str] = None
-    tipo: str  # Tardanza, Inasistencia Inesperada, Solicitud de Permuta / Reemplazo
-    materia: str
+    tipo: str  # Tardanza, Inasistencia Inesperada, Solicitud de Permuta / Reemplazo, Justificación General
+    materia: Optional[str] = None
     cursoId: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("cursoId", "cursoid"),
     )
-    horario: str
+    horario: Optional[str] = None
     motivo: str
     archivoNombre: Optional[str] = Field(
         default="constancia_o_solicitud.pdf",
@@ -186,6 +254,9 @@ def normalizar_incidencia(row: Dict[str, Any]) -> Dict[str, Any]:
         "docenteid": docente_id,
         "cursoId": curso_id,
         "cursoid": curso_id,
+        "materia": str(row.get("materia") or "").strip() or DEFAULT_MATERIA_SIN_CURSO,
+        "horario": str(row.get("horario") or "").strip() or DEFAULT_HORARIO_SIN_CURSO,
+        "esGeneral": not bool(curso_id),
         "docentePropuesto": docente_propuesto,
         "docentepropuesto": docente_propuesto,
         "docenteReemplazo": docente_reemplazo,
@@ -286,8 +357,11 @@ def obtener_incidencia(incidencia_id: str):
 
 
 # 3. Registrar una nueva incidencia o solicitud de permuta (Docente o Admin)
-@router.post("", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_role(["admin", "docente"]))])
-def registrar_incidencia(datos: IncidenciaCreate):
+@router.post("", status_code=status.HTTP_201_CREATED)
+def registrar_incidencia(
+    datos: IncidenciaCreate,
+    current_user: Dict[str, Any] = Depends(require_role(["admin", "docente"])),
+):
     db = load_db()
     incidencias = db.setdefault("incidents", [])
 
@@ -302,6 +376,55 @@ def registrar_incidencia(datos: IncidenciaCreate):
                         existing_ids.add(str(r["id"]).strip())
         except Exception:
             pass
+
+    es_docente_actual = str(current_user.get("rol") or "").strip().lower() == "docente"
+    docente_id = (datos.docenteId or "").strip() or (
+        str(current_user.get("id") or "").strip() if es_docente_actual else None
+    ) or None
+    docente_nombre = (datos.docente or "").strip()
+    if not docente_nombre:
+        docente_nombre = (
+            f"{current_user.get('nombres', '')} {current_user.get('apellidos', '')}".strip()
+            or str(current_user.get("correo") or "").strip()
+            or "Docente"
+        )
+    dni_val = (datos.dni or "").strip() or (
+        str(current_user.get("dni") or "").strip() if es_docente_actual else None
+    ) or None
+    correo_val = (datos.correo or "").strip() or (
+        str(current_user.get("correo") or "").strip() if es_docente_actual else None
+    ) or None
+
+    curso_id = (datos.cursoId or "").strip() or None
+    materia_val = (datos.materia or "").strip()
+    horario_val = (datos.horario or "").strip()
+    tipo_clean = (datos.tipo or "").strip()
+    tipo_lower = tipo_clean.lower()
+
+    if curso_id:
+        curso_info = _buscar_curso_para_incidencia(curso_id, conn=conn, db=db)
+        if curso_info:
+            if not materia_val or _es_placeholder_sin_curso(materia_val):
+                materia_val = str(curso_info.get("asignatura") or "").strip()
+            if not horario_val:
+                horario_val = _formatear_horario_curso(curso_info)
+    else:
+        if ("permuta" in tipo_lower or "reemplazo" in tipo_lower) and _es_placeholder_sin_curso(materia_val):
+            if conn:
+                conn.close()
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    "Las solicitudes de permuta o reemplazo requieren seleccionar un curso asignado. "
+                    "Si aún no tienes cursos asignados, registra una incidencia administrativa/general "
+                    "o solicita a Administración la asignación de tus cursos."
+                ),
+            )
+
+    if not materia_val:
+        materia_val = DEFAULT_MATERIA_SIN_CURSO
+    if not horario_val:
+        horario_val = DEFAULT_HORARIO_SIN_CURSO
 
     requested_id = (datos.id or "").strip()
     is_sequential_inc_id = bool(re.match(r"^INC-D?\d+$", requested_id, re.IGNORECASE))
@@ -325,6 +448,14 @@ def registrar_incidencia(datos: IncidenciaCreate):
         {
             **datos.model_dump(),
             "id": nuevo_id,
+            "docenteId": docente_id,
+            "docente": docente_nombre,
+            "dni": dni_val,
+            "correo": correo_val,
+            "tipo": tipo_clean,
+            "cursoId": curso_id,
+            "materia": materia_val,
+            "horario": horario_val,
             "estado": "Pendiente",
             "fechaPresentacion": fecha_pres,
         }
@@ -358,19 +489,19 @@ def registrar_incidencia(datos: IncidenciaCreate):
                     """,
                     (
                         nuevo_id,
-                        datos.docente,
-                        datos.dni,
-                        datos.correo,
-                        datos.tipo,
+                        docente_nombre,
+                        dni_val,
+                        correo_val,
+                        tipo_clean,
                         fecha_pres,
-                        datos.materia,
-                        datos.horario,
+                        materia_val,
+                        horario_val,
                         datos.motivo,
                         datos.archivoNombre,
                         datos.archivoUrl,
                         datos.archivoPath,
-                        datos.docenteId,
-                        datos.cursoId,
+                        docente_id,
+                        curso_id,
                         datos.docentePropuesto,
                         datos.docenteReemplazo,
                         datos.horarioActualizado,
@@ -389,7 +520,7 @@ def registrar_incidencia(datos: IncidenciaCreate):
 
     incidencias.insert(0, nueva_incidencia)
     save_db(db)
-    print(f"[OK - CREAR INCIDENCIA] Incidencia '{nuevo_id}' ({datos.tipo} - Docente: '{datos.docente}', Curso: '{datos.materia}') registrada correctamente en estado 'Pendiente'.")
+    print(f"[OK - CREAR INCIDENCIA] Incidencia '{nuevo_id}' ({tipo_clean} - Docente: '{docente_nombre}', Curso: '{materia_val}') registrada correctamente en estado 'Pendiente'.")
 
     return {
         "mensaje": "Solicitud / Incidencia registrada correctamente en estado 'Pendiente'",

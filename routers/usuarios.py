@@ -6,6 +6,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, AliasChoices, field_validator, model_validator
 from database import load_db, save_db, get_pg_connection, fetch_all_as_dict, fetch_one_as_dict
+from routers.monitoreo import verificar_cruce_virtual
 from auth import (
     authenticate_with_supabase,
     create_supabase_auth_user,
@@ -98,6 +99,192 @@ def normalizar_rol(rol: Optional[str]) -> str:
     if r.startswith("est") or r.startswith("alum"):
         return "estudiante"
     raise ValueError("El rol debe ser admin, docente o estudiante.")
+
+
+def _deduplicar_cursos(cursos: Any) -> List[str]:
+    return list(dict.fromkeys(parse_course_list(cursos)))
+
+
+def _validar_cruces_cursos_docente(
+    docente_id: str,
+    docente_nombre: str,
+    cursos_objetivo: List[Dict[str, Any]],
+) -> None:
+    """
+    Valida que el conjunto de cursos asignados a un mismo docente no tenga cruces de horario activos.
+    """
+    acumulados: List[Dict[str, Any]] = []
+    for c in cursos_objetivo:
+        candidato = {
+            **c,
+            "docenteId": docente_id,
+            "docente": docente_nombre,
+        }
+        if acumulados:
+            cruce = verificar_cruce_virtual(candidato, acumulados)
+            if cruce.get("status") == "conflict":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=cruce["detail"],
+                )
+        acumulados.append(candidato)
+
+
+def _sincronizar_cursos_desde_docente_pg(
+    cur,
+    docente_id: str,
+    docente_nombre: str,
+    nuevos_cursos: List[str],
+    cursos_previos: Optional[List[str]] = None,
+) -> List[str]:
+    """
+    Sincroniza bidireccionalmente los cursos asignados a un docente en PostgreSQL:
+    - Valida existencia y ausencia de cruces de horario entre los cursos asignados.
+    - Actualiza courses."docenteId" y courses.docente (adquiriendo bloqueos ordenados por ID).
+    - Retira los cursos reasignados del JSONB cursosAsignados de sus docentes anteriores.
+    - Libera (docenteId = NULL, docente = NULL) los cursos que se desasignaron de este docente.
+    """
+    nuevos_clean = _deduplicar_cursos(nuevos_cursos)
+    prev_set = set(_deduplicar_cursos(cursos_previos))
+    new_set = set(nuevos_clean)
+
+    # Descubrir también cursos que actualmente apuntan a docente_id en `courses`
+    cur.execute(
+        'SELECT id FROM courses WHERE "docenteId" = %s ORDER BY id;',
+        (docente_id,),
+    )
+    for row in fetch_all_as_dict(cur) or []:
+        if row.get("id"):
+            prev_set.add(str(row["id"]))
+
+    removidos = sorted(prev_set - new_set)
+    old_owner_removals: Dict[str, List[str]] = {}
+
+    if nuevos_clean:
+        cur.execute(
+            """
+            SELECT id, asignatura, "docenteId", docente, dias, "horaInicio", "horaFin", estado
+            FROM courses
+            WHERE id = ANY(%s)
+            ORDER BY id
+            FOR UPDATE;
+            """,
+            (nuevos_clean,),
+        )
+        encontrados = fetch_all_as_dict(cur) or []
+        encontrados_map = {str(c["id"]): c for c in encontrados}
+        faltantes = [cid for cid in nuevos_clean if cid not in encontrados_map]
+        if faltantes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Los siguientes cursos no existen: {', '.join(faltantes)}",
+            )
+
+        _validar_cruces_cursos_docente(
+            docente_id,
+            docente_nombre,
+            [encontrados_map[cid] for cid in nuevos_clean],
+        )
+
+        for cid in nuevos_clean:
+            prev_owner = str(encontrados_map[cid].get("docenteId") or "").strip()
+            if prev_owner and prev_owner != docente_id:
+                old_owner_removals.setdefault(prev_owner, []).append(cid)
+
+        cur.execute(
+            """
+            UPDATE courses
+            SET "docenteId" = %s,
+                docente = %s
+            WHERE id = ANY(%s);
+            """,
+            (docente_id, docente_nombre, nuevos_clean),
+        )
+
+    if removidos:
+        cur.execute(
+            """
+            UPDATE courses
+            SET "docenteId" = NULL,
+                docente = NULL
+            WHERE id = ANY(%s) AND "docenteId" = %s;
+            """,
+            (removidos, docente_id),
+        )
+
+    # Retirar los cursos reasignados de los docentes anteriores en orden determinístico (evita deadlocks)
+    for prev_doc_id in sorted(old_owner_removals.keys()):
+        reassigned_set = set(old_owner_removals[prev_doc_id])
+        cur.execute('SELECT id, "cursosAsignados" FROM users WHERE id = %s FOR UPDATE;', (prev_doc_id,))
+        prev_row = fetch_one_as_dict(cur)
+        if prev_row:
+            prev_list = parse_course_list(prev_row.get("cursosAsignados"))
+            filtered = [cid for cid in prev_list if cid not in reassigned_set]
+            cur.execute(
+                'UPDATE users SET "cursosAsignados" = %s::jsonb WHERE id = %s;',
+                (json.dumps(filtered), prev_doc_id),
+            )
+
+    return nuevos_clean
+
+
+def _sincronizar_cursos_desde_docente_json(
+    db: Dict[str, Any],
+    docente_id: str,
+    docente_nombre: str,
+    nuevos_cursos: List[str],
+    cursos_previos: Optional[List[str]] = None,
+) -> List[str]:
+    """Versión local (db.json / pytest) de la sincronización bidireccional docente <-> cursos."""
+    nuevos_clean = _deduplicar_cursos(nuevos_cursos)
+    courses = db.get("courses", [])
+    courses_map = {str(c.get("id")): c for c in courses if c.get("id")}
+
+    prev_set = set(_deduplicar_cursos(cursos_previos))
+    for c in courses:
+        if str(c.get("docenteId") or "").strip() == docente_id and c.get("id"):
+            prev_set.add(str(c["id"]))
+
+    new_set = set(nuevos_clean)
+    removidos = prev_set - new_set
+    old_owner_removals: Dict[str, set] = {}
+
+    if nuevos_clean:
+        faltantes = [cid for cid in nuevos_clean if cid not in courses_map]
+        if faltantes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Los siguientes cursos no existen: {', '.join(faltantes)}",
+            )
+
+        _validar_cruces_cursos_docente(
+            docente_id,
+            docente_nombre,
+            [courses_map[cid] for cid in nuevos_clean],
+        )
+
+        for cid in nuevos_clean:
+            curso = courses_map[cid]
+            prev_owner = str(curso.get("docenteId") or "").strip()
+            if prev_owner and prev_owner != docente_id:
+                old_owner_removals.setdefault(prev_owner, set()).add(cid)
+            curso["docenteId"] = docente_id
+            curso["docente"] = docente_nombre
+
+    for cid in removidos:
+        curso = courses_map.get(cid)
+        if curso and str(curso.get("docenteId") or "").strip() == docente_id:
+            curso["docenteId"] = None
+            curso["docente"] = None
+
+    if old_owner_removals:
+        for u in db.get("users", []):
+            uid = str(u.get("id") or "").strip()
+            if uid in old_owner_removals:
+                assigned = parse_course_list(u.get("cursosAsignados"))
+                u["cursosAsignados"] = [cid for cid in assigned if cid not in old_owner_removals[uid]]
+
+    return nuevos_clean
 
 
 # --- MODELOS PYDANTIC ---
@@ -581,8 +768,21 @@ def crear_usuario(
                 ),
             )
             created = fetch_one_as_dict(cur) or {}
+            created_id = str(created.get("id") or user_dict["id"])
 
             # Actualizar campos extendidos (salario, cursosAsignados, cursosInscritos, especialidad) si existen en la tabla
+            cursos_asignados_final = _deduplicar_cursos(user_dict.get("cursosAsignados") or [])
+            if user_dict["rol"] == "docente" and cursos_asignados_final:
+                nombre_completo_doc = f"{user_dict['nombres']} {user_dict['apellidos']}".strip()
+                cursos_asignados_final = _sincronizar_cursos_desde_docente_pg(
+                    cur,
+                    created_id,
+                    nombre_completo_doc,
+                    cursos_asignados_final,
+                    cursos_previos=[],
+                )
+                user_dict["cursosAsignados"] = cursos_asignados_final
+
             try:
                 cur.execute(
                     """
@@ -594,9 +794,9 @@ def crear_usuario(
                     """,
                     (
                         user_dict.get("salario", 0.0),
-                        json.dumps(user_dict.get("cursosAsignados") or []),
+                        json.dumps(cursos_asignados_final),
                         json.dumps(user_dict.get("cursosInscritos") or []),
-                        user_dict["id"],
+                        created_id,
                     ),
                 )
             except Exception:
@@ -668,6 +868,36 @@ def actualizar_usuario(identificador: str, user_data: UserUpdate):
                 if not user:
                     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado")
 
+                rol_previo = str(user.get("rol") or "").strip().lower()
+                rol_final = str(update_data.get("rol") or rol_previo).strip().lower()
+                nombres_final = str(update_data.get("nombres") or user.get("nombres") or "").strip()
+                apellidos_final = str(update_data.get("apellidos") or user.get("apellidos") or "").strip()
+                nombre_completo_final = f"{nombres_final} {apellidos_final}".strip()
+
+                debe_sincronizar_cursos = (
+                    ("cursosAsignados" in update_data and rol_final == "docente")
+                    or (rol_previo == "docente" and rol_final != "docente")
+                )
+                if debe_sincronizar_cursos:
+                    nuevos_cursos_doc = (
+                        _deduplicar_cursos(update_data.get("cursosAsignados"))
+                        if rol_final == "docente"
+                        else []
+                    )
+                    cursos_sincronizados = _sincronizar_cursos_desde_docente_pg(
+                        cur,
+                        user["id"],
+                        nombre_completo_final,
+                        nuevos_cursos_doc,
+                        cursos_previos=parse_course_list(user.get("cursosAsignados")),
+                    )
+                    update_data["cursosAsignados"] = cursos_sincronizados
+                elif rol_final == "docente" and ("nombres" in update_data or "apellidos" in update_data):
+                    cur.execute(
+                        'UPDATE courses SET docente = %s WHERE "docenteId" = %s;',
+                        (nombre_completo_final, user["id"]),
+                    )
+
                 quoted_cols = {
                     "fechaNacimiento",
                     "carreraObjetivo",
@@ -695,7 +925,7 @@ def actualizar_usuario(identificador: str, user_data: UserUpdate):
                     query = f"UPDATE users SET {', '.join(set_clauses)} WHERE id = %s RETURNING *;"
                     cur.execute(query, tuple(values))
                     updated_row = fetch_one_as_dict(cur) or {**user, **update_data}
-                    conn.commit()
+                conn.commit()
 
                 normalized = UsuarioResponse.model_validate({**user, **update_data, **updated_row}).model_dump()
                 print(f"[OK - ACTUALIZAR USUARIO] Usuario '{normalized['nombres']} {normalized['apellidos']}' (ID: {normalized['id']}) actualizado correctamente.")
@@ -725,6 +955,36 @@ def actualizar_usuario(identificador: str, user_data: UserUpdate):
     if not user:
         print(f"[ERROR - ACTUALIZAR USUARIO] Ocurrió un error al actualizar el usuario '{identificador}'. Motivo: Usuario no encontrado.")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado")
+
+    rol_previo = str(user.get("rol") or "").strip().lower()
+    rol_final = str(update_data.get("rol") or rol_previo).strip().lower()
+    nombres_final = str(update_data.get("nombres") or user.get("nombres") or "").strip()
+    apellidos_final = str(update_data.get("apellidos") or user.get("apellidos") or "").strip()
+    nombre_completo_final = f"{nombres_final} {apellidos_final}".strip()
+
+    debe_sincronizar_cursos = (
+        ("cursosAsignados" in update_data and rol_final == "docente")
+        or (rol_previo == "docente" and rol_final != "docente")
+    )
+    if debe_sincronizar_cursos:
+        nuevos_cursos_doc = (
+            _deduplicar_cursos(update_data.get("cursosAsignados"))
+            if rol_final == "docente"
+            else []
+        )
+        cursos_sincronizados = _sincronizar_cursos_desde_docente_json(
+            db,
+            str(user.get("id") or ""),
+            nombre_completo_final,
+            nuevos_cursos_doc,
+            cursos_previos=parse_course_list(user.get("cursosAsignados")),
+        )
+        update_data["cursosAsignados"] = cursos_sincronizados
+    elif rol_final == "docente" and ("nombres" in update_data or "apellidos" in update_data):
+        for c in db.get("courses", []):
+            if str(c.get("docenteId") or "").strip() == str(user.get("id") or ""):
+                c["docente"] = nombre_completo_final
+
     for key, value in update_data.items():
         user[key] = value
     save_db(db)
@@ -756,6 +1016,12 @@ def eliminar_usuario(identificador: str):
                 user_id = row["id"]
                 user_email = row["correo"]
                 auth_id = row.get("auth_user_id")
+
+                # 1.5 Liberar los cursos donde este usuario figuraba como docente titular
+                cur.execute(
+                    'UPDATE courses SET "docenteId" = NULL, docente = NULL WHERE "docenteId" = %s;',
+                    (user_id,),
+                )
 
                 # 2. Eliminar de public.users
                 cur.execute("DELETE FROM users WHERE id = %s;", (user_id,))
@@ -795,6 +1061,11 @@ def eliminar_usuario(identificador: str):
     if not user_to_delete:
         print(f"[ERROR - ELIMINAR USUARIO] Ocurrió un error al eliminar al usuario '{identificador}'. Motivo: Usuario no encontrado.")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado")
+    deleted_id = str(user_to_delete.get("id") or "")
+    for c in db.get("courses", []):
+        if deleted_id and str(c.get("docenteId") or "").strip() == deleted_id:
+            c["docenteId"] = None
+            c["docente"] = None
     db["users"] = [u for u in users if u.get("correo") != identificador and u.get("id") != identificador]
     save_db(db)
     print(f"[OK - ELIMINAR USUARIO] Usuario '{user_to_delete.get('nombres', '')} {user_to_delete.get('apellidos', '')}' (ID: {user_to_delete.get('id')}) eliminado correctamente (modo local).")

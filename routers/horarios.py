@@ -17,8 +17,8 @@ class CourseCreate(BaseModel):
     asignatura: str
     area: str
     carrera: str
-    docenteId: str
-    docente: str
+    docenteId: Optional[str] = None
+    docente: Optional[str] = ""
     dias: List[str]
     horaInicio: str
     horaFin: str
@@ -104,9 +104,15 @@ def sincronizar_cursos_asignados_docente(course_id: str, new_docente_id: Optiona
         print(f"[Horarios] Advertencia al sincronizar cursosAsignados en db.json: {e}")
 
 
-# Listar todos los cursos (Cronograma global o filtrado por ciclo_id)
+# Listar todos los cursos (Cronograma global o filtrado por ciclo_id, docente_id, disponibilidad o área)
 @router.get("/cursos", dependencies=[Depends(require_role(["admin", "docente", "estudiante"]))])
-def listar_cursos(ciclo_id: Optional[str] = None):
+def listar_cursos(
+    ciclo_id: Optional[str] = None,
+    docente_id: Optional[str] = None,
+    solo_disponibles: Optional[bool] = None,
+    area: Optional[str] = None,
+):
+    has_filters = any(v is not None and v != "" for v in (ciclo_id, docente_id, solo_disponibles, area))
     conn = get_pg_connection()
     if conn:
         try:
@@ -121,14 +127,26 @@ def listar_cursos(ciclo_id: Optional[str] = None):
                     FROM courses c
                     LEFT JOIN ciclos_academicos ca ON ca.id = c.ciclo_id
                 """
+                conditions = []
                 params = []
                 if ciclo_id:
-                    query += " WHERE c.ciclo_id = %s"
+                    conditions.append("c.ciclo_id = %s")
                     params.append(ciclo_id)
+                if docente_id:
+                    conditions.append('c."docenteId" = %s')
+                    params.append(docente_id)
+                if solo_disponibles is True:
+                    conditions.append('(c."docenteId" IS NULL OR BTRIM(c."docenteId") = \'\')')
+                    conditions.append("COALESCE(LOWER(c.estado), 'activo') = 'activo'")
+                if area:
+                    conditions.append("LOWER(COALESCE(c.area, '')) LIKE LOWER(%s)")
+                    params.append(f"%{area.strip()}%")
+                if conditions:
+                    query += " WHERE " + " AND ".join(conditions)
                 query += " ORDER BY c.created_at DESC;"
                 cur.execute(query, tuple(params))
                 rows = fetch_all_as_dict(cur)
-                if rows is not None and (len(rows) > 0 or ciclo_id):
+                if rows is not None and (len(rows) > 0 or has_filters):
                     return rows
         except Exception as e:
             print(f"[Horarios] Fallback listar_cursos a db.json: {e}")
@@ -139,6 +157,18 @@ def listar_cursos(ciclo_id: Optional[str] = None):
     courses = db.get("courses", [])
     if ciclo_id:
         courses = [c for c in courses if (c.get("cicloId") or c.get("ciclo_id")) == ciclo_id]
+    if docente_id:
+        courses = [c for c in courses if str(c.get("docenteId") or "").strip() == docente_id.strip()]
+    if solo_disponibles is True:
+        courses = [
+            c
+            for c in courses
+            if not str(c.get("docenteId") or "").strip()
+            and str(c.get("estado") or "Activo").strip().lower() == "activo"
+        ]
+    if area:
+        area_low = area.strip().lower()
+        courses = [c for c in courses if area_low in str(c.get("area") or "").lower()]
     return courses
 
 
@@ -181,17 +211,22 @@ def obtener_curso(curso_id: str):
 # Crear un curso (Solo Admin)
 @router.post("/cursos", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_role(["admin"]))])
 def crear_curso(course: CourseCreate):
+    docente_id_clean = (course.docenteId or "").strip() or None
+    docente_clean = (course.docente or "").strip() or None
     course_dict = course.model_dump()
+    course_dict["docenteId"] = docente_id_clean
+    course_dict["docente"] = docente_clean
     existing_courses = obtener_cursos_para_validacion()
 
     if any(c.get("id") == course.id for c in existing_courses):
         print(f"[ERROR - CREAR CURSO] Ocurrió un error al crear el curso '{course.asignatura}' (ID: {course.id}). Motivo: El ID del curso ya existe.")
         raise HTTPException(status_code=400, detail="El ID del curso ya existe")
 
-    cruce = verificar_cruce_virtual(course_dict, existing_courses)
-    if cruce["status"] == "conflict":
-        print(f"[ERROR - CREAR CURSO] Ocurrió un error al crear el curso '{course.asignatura}'. Motivo: {cruce['detail']}")
-        raise HTTPException(status_code=400, detail=cruce["detail"])
+    if docente_id_clean or docente_clean:
+        cruce = verificar_cruce_virtual(course_dict, existing_courses)
+        if cruce["status"] == "conflict":
+            print(f"[ERROR - CREAR CURSO] Ocurrió un error al crear el curso '{course.asignatura}'. Motivo: {cruce['detail']}")
+            raise HTTPException(status_code=400, detail=cruce["detail"])
 
     conn = get_pg_connection()
     if conn:
@@ -224,8 +259,8 @@ def crear_curso(course: CourseCreate):
                         course.area,
                         course.carrera,
                         resolved_ciclo_id,
-                        course.docenteId,
-                        course.docente,
+                        docente_id_clean,
+                        docente_clean,
                         json.dumps(course.dias),
                         course.horaInicio,
                         course.horaFin,
@@ -249,8 +284,9 @@ def crear_curso(course: CourseCreate):
         db["courses"] = courses
         save_db(db)
 
-    sincronizar_cursos_asignados_docente(course.id, course.docenteId)
-    print(f"[OK - CREAR CURSO] Curso '{course.asignatura}' (ID: {course.id}, Docente: {course.docente}) creado correctamente.")
+    if docente_id_clean:
+        sincronizar_cursos_asignados_docente(course.id, docente_id_clean)
+    print(f"[OK - CREAR CURSO] Curso '{course.asignatura}' (ID: {course.id}, Docente: {docente_clean or 'Sin asignar'}) creado correctamente.")
 
     return {"mensaje": "Curso registrado exitosamente", "id": course.id, "curso": course_dict}
 
@@ -265,7 +301,11 @@ def editar_curso(curso_id: str, course: CourseCreate):
             detail="El ID del curso en la ruta y en el cuerpo debe coincidir",
         )
 
+    docente_id_clean = (course.docenteId or "").strip() or None
+    docente_clean = (course.docente or "").strip() or None
     course_dict = course.model_dump()
+    course_dict["docenteId"] = docente_id_clean
+    course_dict["docente"] = docente_clean
     existing_courses = obtener_cursos_para_validacion()
     curso_previo = next((c for c in existing_courses if c.get("id") == curso_id), None)
 
@@ -274,10 +314,11 @@ def editar_curso(curso_id: str, course: CourseCreate):
         raise HTTPException(status_code=404, detail="Curso no encontrado")
 
     # Validar que la edición no genere cruce con otros cursos activos del docente (excluyendo curso_id)
-    cruce = verificar_cruce_virtual(course_dict, existing_courses)
-    if cruce["status"] == "conflict":
-        print(f"[ERROR - EDITAR CURSO] Ocurrió un error al actualizar el curso '{course.asignatura}' (ID: {curso_id}). Motivo: {cruce['detail']}")
-        raise HTTPException(status_code=400, detail=cruce["detail"])
+    if docente_id_clean or docente_clean:
+        cruce = verificar_cruce_virtual(course_dict, existing_courses)
+        if cruce["status"] == "conflict":
+            print(f"[ERROR - EDITAR CURSO] Ocurrió un error al actualizar el curso '{course.asignatura}' (ID: {curso_id}). Motivo: {cruce['detail']}")
+            raise HTTPException(status_code=400, detail=cruce["detail"])
 
     old_docente_id = curso_previo.get("docenteId")
 
@@ -318,8 +359,8 @@ def editar_curso(curso_id: str, course: CourseCreate):
                         course.area,
                         course.carrera,
                         resolved_ciclo_id,
-                        course.docenteId,
-                        course.docente,
+                        docente_id_clean,
+                        docente_clean,
                         json.dumps(course.dias),
                         course.horaInicio,
                         course.horaFin,
@@ -348,8 +389,8 @@ def editar_curso(curso_id: str, course: CourseCreate):
         db["courses"] = courses
         save_db(db)
 
-    sincronizar_cursos_asignados_docente(curso_id, course.docenteId, old_docente_id)
-    print(f"[OK - EDITAR CURSO] Curso '{course.asignatura}' (ID: {curso_id}, Docente: {course.docente}) actualizado correctamente.")
+    sincronizar_cursos_asignados_docente(curso_id, docente_id_clean, old_docente_id)
+    print(f"[OK - EDITAR CURSO] Curso '{course.asignatura}' (ID: {curso_id}, Docente: {docente_clean or 'Sin asignar'}) actualizado correctamente.")
 
     return {"mensaje": "Curso actualizado exitosamente", "id": curso_id, "curso": course_dict}
 
@@ -358,13 +399,19 @@ def editar_curso(curso_id: str, course: CourseCreate):
 @router.delete("/cursos/{curso_id}", dependencies=[Depends(require_role(["admin"]))])
 def eliminar_curso(curso_id: str):
     found = False
+    old_docente_id = None
     conn = get_pg_connection()
     if conn:
         try:
             with conn.cursor() as cur:
-                cur.execute("UPDATE courses SET estado = 'Inactivo' WHERE id = %s RETURNING id;", (curso_id,))
-                if cur.fetchone():
+                cur.execute(
+                    'UPDATE courses SET estado = \'Inactivo\' WHERE id = %s RETURNING id, "docenteId";',
+                    (curso_id,),
+                )
+                row = fetch_one_as_dict(cur)
+                if row:
                     found = True
+                    old_docente_id = row.get("docenteId")
                 conn.commit()
         except Exception as e:
             conn.rollback()
@@ -378,6 +425,8 @@ def eliminar_curso(curso_id: str):
 
     if curso is not None:
         found = True
+        if not old_docente_id:
+            old_docente_id = curso.get("docenteId")
         curso["estado"] = "Inactivo"
         db["courses"] = courses
         save_db(db)
@@ -385,6 +434,9 @@ def eliminar_curso(curso_id: str):
     if not found:
         print(f"[ERROR - ELIMINAR CURSO] Ocurrió un error al eliminar el curso '{curso_id}'. Motivo: Curso no encontrado.")
         raise HTTPException(status_code=404, detail="Curso no encontrado")
+
+    if old_docente_id:
+        sincronizar_cursos_asignados_docente(curso_id, None, old_docente_id)
 
     print(f"[OK - ELIMINAR CURSO] Curso '{curso_id}' eliminado lógicamente (Inactivo) correctamente.")
     return {"mensaje": "Curso eliminado lógicamente", "id": curso_id}
