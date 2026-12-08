@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,7 +21,8 @@ from routers import (
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    warmup_pg_pool(6)
+    # En Vercel Serverless evitamos abrir 6 conexiones simultáneas por cold start
+    warmup_pg_pool(1 if os.getenv("VERCEL") else 6)
     yield
 
 
