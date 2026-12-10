@@ -4,17 +4,17 @@
 ### Servicio RESTful Transaccional, Control de Aulas en Vivo y Motor Documental PDF
 
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-2.1.0-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://backend-proyectofinal.fly.dev/docs)
+[![FastAPI](https://img.shields.io/badge/FastAPI-2.1.0-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://backend-proyecto-final-sooty.vercel.app/docs)
 [![Supabase](https://img.shields.io/badge/Supabase-PostgreSQL_%7C_Auth_%7C_Storage-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white)](https://supabase.com/)
-[![Docker](https://img.shields.io/badge/Docker-Container-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/)
-[![Fly.io](https://img.shields.io/badge/Deploy-Fly.io-7B3FE4?style=for-the-badge&logo=flydotio&logoColor=white)](https://backend-proyectofinal.fly.dev/)
+[![Docker](https://img.shields.io/badge/Docker-Container-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/) </br>
+[![Vercel](https://img.shields.io/badge/Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://backend-proyecto-final-sooty.vercel.app/)
 [![Pytest](https://img.shields.io/badge/Tests-65_Passed-10B981?style=for-the-badge&logo=pytest&logoColor=white)](#pruebas-automatizadas-pytest)
 
 <p align="center">
   Núcleo transaccional en producción de la <strong>Academia Preuniversitaria Virtual</strong>. Gestiona autenticación JWT con <strong>Supabase Auth</strong>, persistencia ACID en <strong>PostgreSQL</strong> mediante pool de conexiones reutilizables, almacenamiento privado firmado en <strong>Supabase Storage</strong> y emisión nativa de actas corporativas en PDF con <strong>ReportLab</strong>.
 </p>
 
-[Swagger UI en Vivo (`/docs`)](https://backend-proyectofinal.fly.dev/docs) · [Estado SQL (`/health/db`)](https://backend-proyectofinal.fly.dev/health/db) · [Repositorio Frontend](https://github.com/lincoln-vega/Front-ProyectoFinal)
+[Swagger UI en Vivo (`/docs`)](https://backend-proyecto-final-sooty.vercel.app/docs) · [Estado SQL (`/health/db`)](https://backend-proyecto-final-sooty.vercel.app/health/db) · [Repositorio Frontend](https://github.com/lincoln-vega/Front-ProyectoFinal)
 
 </div>
 
@@ -22,7 +22,7 @@
 
 ## 🔐 Credenciales Oficiales de Evaluación (Sincronizadas en Producción)
 
-Todas las cuentas siguientes están operativas en **Supabase Auth** y `public.users` para pruebas tanto desde el portal web en Vercel como desde `https://backend-proyectofinal.fly.dev/docs`:
+Todas las cuentas siguientes están operativas en **Supabase Auth** y `public.users` para pruebas tanto desde el portal web en Vercel como desde `https://backend-proyecto-final-sooty.vercel.app/docs`:
 
 | Rol RBAC | Correo Electrónico | Contraseña | Usuario Registrado | Especialidad / Carrera y Periodo |
 | :--- | :--- | :--- | :--- | :--- |
@@ -111,7 +111,7 @@ La suite valida RBAC, validadores documentales, cruces horarios, clases en vivo,
 pytest -q
 # Resultado esperado: 65 passed
 ```
-
+<!--
 ### 3. Despliegue en Contenedor (Fly.io)
 
 El repositorio incluye `Dockerfile` (`python:3.12-slim` sin privilegios `root`) y `fly.toml` preconfigurado (`internal_port = 8000`, `512mb` RAM y *auto-stop/auto-start*):
