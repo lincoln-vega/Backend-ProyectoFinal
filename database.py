@@ -154,7 +154,7 @@ def warmup_pg_pool(target_conns: int = 6) -> None:
         _WARMED_UP = True
 
     def _bg_warm():
-        n = max(2, min(target_conns, 8))
+        n = max(1, min(target_conns, 8))
         try:
             with ThreadPoolExecutor(max_workers=n) as ex:
                 conns = list(ex.map(lambda _: _open_new_raw_conn(), range(n)))
